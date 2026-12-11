@@ -3310,6 +3310,7 @@
     #edit-poem-form.active { display: block; }
 
     /* Toast */
+    #letter-editor { border: 0; margin: 0; padding: 0; min-width: 0; }
     .admin-toast {
       position: fixed; bottom: 2rem; left: 50%;
       transform: translateX(-50%) translateY(10px);
@@ -3321,7 +3322,7 @@
       font-family: 'Lato', sans-serif;
       font-size: 0.82rem;
       letter-spacing: 0.06em;
-      z-index: 9999;
+      z-index: 13000;
       opacity: 0;
       transition: opacity 0.3s, transform 0.3s;
       pointer-events: none;
@@ -4104,14 +4105,20 @@
         <div id="tab-letter" style="display:none;">
           <p class="tab-heading"><span class="tab-heading-icon">✉</span> The Letter</p>
           <p class="tab-hint">This appears in the letter section with a typewriter effect.</p>
-          <div class="af">
-            <label>Your Letter</label>
-            <textarea id="a-letter" style="min-height:220px;" placeholder="Write your heartfelt letter here…&#10;&#10;It will appear with a typewriter effect."></textarea>
+          <div id="letter-load-status" role="status">
+            <span id="letter-load-message">Loading the letter…</span>
+            <button id="letter-retry" type="button" onclick="refreshSiteContent()" hidden>Try again</button>
           </div>
-          <div class="admin-btns">
-            <button class="btn-publish" onclick="saveLetter()">Save Letter &nbsp;✦</button>
-            <button class="btn-discard" onclick="closeAdmin()">Cancel</button>
-          </div>
+          <fieldset id="letter-editor" disabled>
+            <div class="af">
+              <label>Your Letter</label>
+              <textarea id="a-letter" style="min-height:220px;" placeholder="Write your heartfelt letter here…&#10;&#10;It will appear with a typewriter effect."></textarea>
+            </div>
+            <div class="admin-btns">
+              <button class="btn-publish" onclick="saveLetter()">Save Letter &nbsp;✦</button>
+              <button class="btn-discard" onclick="closeAdmin()">Cancel</button>
+            </div>
+          </fieldset>
         </div>
 
         <!-- MUSIC -->
@@ -4186,7 +4193,7 @@
   </div>
 </div>
 
-<div class="admin-toast" id="admin-toast"></div>
+<div class="admin-toast" id="admin-toast" role="status"></div>
 
 <script>
 /* ═══════════════════════════════════════
@@ -4273,7 +4280,70 @@ function showDataError(context, error, notify = true) {
   if (notify) showAdminToast(`${context} failed: ${error.message || 'Check Supabase setup.'}`);
 }
 
-async function loadSiteData() {
+// Each section paints as soon as its own request finishes. Retry only failed reads.
+const contentLoaders = {
+  async gallery(signal) {
+    const { data, error } = await supabaseClient.from('gallery_items').select('*')
+      .order('sort_order', { ascending: true }).order('created_at', { ascending: false }).abortSignal(signal);
+    if (error) throw error;
+    galleryData = data.map(item => ({
+      id: item.id, image_path: item.image_path,
+      src: getPublicUrl('memories', item.image_path), cap: item.caption || ''
+    }));
+    buildGallery();
+    if (document.getElementById('tab-gallery').getClientRects().length) renderAdminGalleryList();
+  },
+  async poems(signal) {
+    const { data, error } = await supabaseClient.from('poems').select('*')
+      .order('written_on', { ascending: false }).order('created_at', { ascending: false }).abortSignal(signal);
+    if (error) throw error;
+    savedPoems = data.map(poem => ({
+      id: poem.id, title: poem.title, date: poem.written_on,
+      content: poem.content, createdAt: poem.created_at
+    }));
+    buildPoems();
+    buildRecent();
+    if (document.getElementById('tab-manage').getClientRects().length) renderAdminPoemsList();
+  },
+  async letter(signal) {
+    const { data, error } = await supabaseClient.from('site_settings').select('key,value').abortSignal(signal);
+    if (error) throw error;
+    const value = data.find(row => row.key === 'letter')?.value;
+    letterText = typeof value === 'string' ? value : defaultLetter;
+    const fields = document.getElementById('letter-editor');
+    if (fields.disabled) document.getElementById('a-letter').value = letterText;
+    fields.disabled = false;
+    document.getElementById('letter-load-status').hidden = true;
+    const body = document.getElementById('letter-body');
+    letterAnimationVersion++;
+    const cursor = document.createElement('span');
+    cursor.id = 'letter-cursor';
+    body.replaceChildren(cursor);
+    letterStarted = false;
+    initLetter();
+  },
+  async music(signal) {
+    const { data, error } = await supabaseClient.from('music_tracks').select('*')
+      .order('sort_order', { ascending: true }).order('created_at', { ascending: false }).abortSignal(signal);
+    if (error) throw error;
+    playlist = data.map(track => ({
+      id: track.id, audio_path: track.audio_path,
+      src: getPublicUrl('music', track.audio_path), name: track.name || 'Track'
+    }));
+    if (playlist.length) {
+      const saved = getSavedMusicState();
+      const selected = playlist.findIndex(t => t.id === saved.id);
+      const index = Number.isInteger(saved.track) ? saved.track : 0;
+      loadTrack(selected >= 0 ? selected : Math.max(0, Math.min(index, playlist.length - 1)));
+      tryMusicAutoplayNow();
+    }
+    if (document.getElementById('tab-music').getClientRects().length) renderMusicTrackList();
+    if (hifiOpen) { buildJcardPlaylist(); syncHifiTapeState(); }
+  }
+};
+
+const pendingSections = new Set(Object.keys(contentLoaders));
+async function loadSiteData(sections = Object.keys(contentLoaders)) {
   if (!supabaseClient) {
     supabaseClient = window.supabase?.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
     if (!supabaseClient) throw new Error('Connection library unavailable. Please reload the page.');
@@ -4281,50 +4351,17 @@ async function loadSiteData() {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
-  const [galleryRes, poemsRes, settingsRes, musicRes] = await Promise.all([
-    supabaseClient.from('gallery_items').select('*').order('sort_order', { ascending: true }).order('created_at', { ascending: false }).abortSignal(controller.signal),
-    supabaseClient.from('poems').select('*').order('written_on', { ascending: false }).order('created_at', { ascending: false }).abortSignal(controller.signal),
-    supabaseClient.from('site_settings').select('key,value').abortSignal(controller.signal),
-    supabaseClient.from('music_tracks').select('*').order('sort_order', { ascending: true }).order('created_at', { ascending: false }).abortSignal(controller.signal)
-  ]);
-
-  if (!galleryRes.error) {
-    galleryData = galleryRes.data.map(item => ({
-      id: item.id,
-      image_path: item.image_path,
-      src: getPublicUrl('memories', item.image_path),
-      cap: item.caption || ''
+    await Promise.all(Array.from(sections, async section => {
+      try {
+        await contentLoaders[section](controller.signal);
+        pendingSections.delete(section);
+      } catch (error) {
+        pendingSections.add(section);
+        showDataError(section + ' load', error, false);
+      }
     }));
-  } else if (galleryRes.error) showDataError('Gallery load', galleryRes.error, false);
-
-  if (!poemsRes.error) {
-    savedPoems = poemsRes.data.map(poem => ({
-      id: poem.id,
-      title: poem.title,
-      date: poem.written_on,
-      content: poem.content,
-      createdAt: poem.created_at
-    }));
-  } else showDataError('Poems load', poemsRes.error, false);
-
-  if (!settingsRes.error) {
-    const settings = Object.fromEntries(settingsRes.data.map(row => [row.key, row.value]));
-    if (typeof settings.letter === 'string') letterText = settings.letter;
-  } else showDataError('Settings load', settingsRes.error, false);
-
-  if (!musicRes.error) {
-    playlist = musicRes.data.map(track => ({
-      id: track.id,
-      audio_path: track.audio_path,
-      src: getPublicUrl('music', track.audio_path),
-      name: track.name || 'Track'
-    }));
-  } else showDataError('Music load', musicRes.error, false);
-  const failure = [galleryRes, poemsRes, settingsRes, musicRes].find(r => r.error);
-  if (failure) throw failure.error;
   } finally { clearTimeout(timeout); }
 }
-
 /* ═══════════════════════════════════════
    TOAST
 ═══════════════════════════════════════ */
@@ -4347,24 +4384,19 @@ async function refreshSiteContent() {
   const retry = notice.querySelector('button');
   retry.disabled = true;
   try {
-    await loadSiteData();
-    buildGallery(); buildPoems(); buildRecent();
-    const body = document.getElementById('letter-body');
-    letterAnimationVersion++;
-    body.replaceChildren();
-    const cursor = document.createElement('span'); cursor.id = 'letter-cursor'; body.appendChild(cursor);
-    letterStarted = false; initLetter();
-    if (playlist.length) {
-      const saved = getSavedMusicState();
-      const selected = playlist.findIndex(t => t.id === saved.id);
-      loadTrack(selected >= 0 ? selected : Math.min(saved.track || 0, playlist.length - 1));
-      tryMusicAutoplayNow();
-    }
-    notice.hidden = true;
+    await loadSiteData(pendingSections);
+    notice.hidden = pendingSections.size === 0;
   } catch (e) {
     console.error('Content load:', e);
     notice.hidden = false;
-  } finally { contentLoadInFlight = false; retry.disabled = false; }
+  } finally {
+    contentLoadInFlight = false;
+    retry.disabled = false;
+    if (pendingSections.has('letter')) {
+      document.getElementById('letter-load-message').textContent = 'The letter couldn’t load.';
+      document.getElementById('letter-retry').hidden = false;
+    }
+  }
 }
 window.addEventListener('DOMContentLoaded', () => {
   if (!introComplete && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
@@ -5486,6 +5518,13 @@ function previewGalleryImage(input) {
   document.getElementById('a-gallery-caption').value = '';
   input.value = '';
 }
+async function nextSortOrder(table) {
+  const { data, error } = await supabaseClient.from(table).select('sort_order')
+    .order('sort_order', { ascending: false }).limit(1);
+  if (error) throw error;
+  return (data[0]?.sort_order ?? -1) + 1;
+}
+
 async function saveGalleryImage() {
   const caption = document.getElementById('a-gallery-caption').value.trim();
   if (!pendingGalleryFile) { showAdminToast('Please choose a photo first'); return; }
@@ -5514,6 +5553,7 @@ async function saveGalleryImage() {
   const ext = fileToUpload.type === 'image/jpeg' ? 'jpg' : (pendingGalleryFile.name.split('.').pop() || 'img').replace(/[^a-z0-9]/gi, '');
   const path = `gallery/${crypto.randomUUID()}-${safeName}.${ext}`;
 
+  const sortOrder = await nextSortOrder('gallery_items');
   const upload = await supabaseClient.storage.from('memories').upload(path, fileToUpload, { upsert: false });
   if (upload.error) {
     showDataError('Photo upload', upload.error);
@@ -5527,7 +5567,7 @@ async function saveGalleryImage() {
   const insert = await supabaseClient.from('gallery_items').insert({
     image_path: path,
     caption,
-    sort_order: galleryData.length
+    sort_order: sortOrder
   }).select().single();
   if (insert.error) {
     await removeStoredFile('memories', path);
@@ -5744,9 +5784,7 @@ async function publishPoem() {
   }).select().single();
   if (error) { showDataError('Poem publish', error); return; }
   savedPoems.unshift({ id: data.id, title: data.title, date: data.written_on, content: data.content, createdAt: data.created_at || new Date().toISOString() });
-  document.getElementById('a-title').value = '';
-  document.getElementById('a-content').value = '';
-  document.getElementById('a-date').value = localDateValue();
+  resetPoemEditor();
   closeAdmin();
   buildPoems();
   buildRecent();
@@ -5762,7 +5800,7 @@ function switchTab(tabName, btn) {
   document.querySelectorAll('.admin-tab').forEach(b => b.classList.remove('active'));
   document.getElementById('tab-'+tabName).style.display = 'block';
   btn.classList.add('active');
-  if (tabName === 'poem' && editingPoemId) { editingPoemId = null; document.getElementById('a-title').value = ''; document.getElementById('a-content').value = ''; document.querySelector('#tab-poem .btn-publish').textContent = 'Publish ✦'; document.querySelector('#tab-poem .btn-publish').setAttribute('onclick','publishPoem()'); }
+  if (tabName === 'poem' && editingPoemId) resetPoemEditor();
   if (tabName === 'manage') renderAdminPoemsList();
   if (tabName === 'music') openMusicAdminTab();
   if (tabName === 'gallery') renderAdminGalleryList();
@@ -5816,6 +5854,14 @@ function escapeHtml(text) {
   div.textContent = text;
   return div.innerHTML;
 }
+function resetPoemEditor() {
+  document.getElementById('a-title').value = '';
+  document.getElementById('a-content').value = '';
+  document.getElementById('a-date').value = localDateValue();
+  editingPoemId = null;
+  document.querySelector('#tab-poem .btn-publish').textContent = 'Publish ✦';
+  document.querySelector('#tab-poem .btn-publish').setAttribute('onclick', 'publishPoem()');
+}
 function editPoem(id) {
   const poem = getSavedPoems().find(p => p.id === id);
   if (!poem) return;
@@ -5848,12 +5894,7 @@ async function updatePoem() {
   }).eq('id', editingPoemId);
   if (error) { showDataError('Poem update', error); return; }
   poems[index] = { id: editingPoemId, title, date, content, createdAt: poems[index].createdAt };
-  document.getElementById('a-title').value = '';
-  document.getElementById('a-content').value = '';
-  document.getElementById('a-date').value = localDateValue();
-  editingPoemId = null;
-  document.querySelector('#tab-poem .btn-publish').textContent = 'Publish ✦';
-  document.querySelector('#tab-poem .btn-publish').setAttribute('onclick', 'publishPoem()');
+  resetPoemEditor();
   closeAdmin();
   buildPoems();
   buildRecent();
@@ -5880,6 +5921,7 @@ async function deletePoem(id) {
    LETTER SAVE
 ═══════════════════════════════════════ */
 async function saveLetter() {
+  if (document.getElementById('letter-editor').disabled) return;
   const newLetter = document.getElementById('a-letter').value.trim();
   if (!newLetter) { showAdminToast('Please write something ✦'); return; }
   const { error } = await supabaseClient.from('site_settings').upsert({
@@ -6804,12 +6846,13 @@ async function addMusicToPlaylist() {
   if (!pendingMusicData || !pendingMusicFile) return;
   const name = document.getElementById('a-music-name').value.trim() || pendingMusicData.name;
   const path = `tracks/${crypto.randomUUID()}-${pendingMusicFile.name.replace(/[^a-z0-9._-]/gi, '-')}`;
+  const sortOrder = await nextSortOrder('music_tracks');
   const upload = await supabaseClient.storage.from('music').upload(path, pendingMusicFile, { upsert: false });
   if (upload.error) { showDataError('Music upload', upload.error); return; }
   const insert = await supabaseClient.from('music_tracks').insert({
     name,
     audio_path: path,
-    sort_order: playlist.length
+    sort_order: sortOrder
   }).select().single();
   if (insert.error) { await removeStoredFile('music', path); showDataError('Track save', insert.error); return; }
   playlist.push({ id: insert.data.id, audio_path: path, src: getPublicUrl('music', path), name });
@@ -6834,9 +6877,9 @@ async function addMusicTrackRow() {
   const insert = await supabaseClient.from('music_tracks').insert({
     name,
     audio_path: url,
-    sort_order: playlist.length
+    sort_order: await nextSortOrder('music_tracks')
   }).select().single();
-  if (insert.error) { await removeStoredFile('music', path); showDataError('Track save', insert.error); return; }
+  if (insert.error) { showDataError('Track save', insert.error); return; }
   playlist.push({ id: insert.data.id, audio_path: url, src: url, name });
   if (playlist.length === 1) loadTrack(0);
   renderMusicTrackList();
